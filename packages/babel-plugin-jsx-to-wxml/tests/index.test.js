@@ -376,8 +376,9 @@ describe('@rsmax/babel-plugin-jsx-to-wxml', () => {
       const jsxNode = findJsxInExportDefault(ast);
       const result = jsxElementToWxml(code, jsxNode);
 
-      // 字符串字面量内部的 "this.data." 必须原样保留，不能被误删
-      expect(result.wxml).toContain('"this.data.default"');
+      // 字符串字面量内部的 "this.data." 必须原样保留，不能被误删；
+      // 序列化为 WXML 安全的单引号字面量，避免在双引号属性中提前闭合
+      expect(result.wxml).toContain("'this.data.default'");
       // this.data.count / this.foo 前缀应被剥离
       expect(result.wxml).toContain('{{count}}');
       expect(result.wxml).toContain('{{foo}}');
@@ -389,8 +390,8 @@ describe('@rsmax/babel-plugin-jsx-to-wxml', () => {
       const jsxNode = findJsxInExportDefault(ast);
       const result = jsxElementToWxml(code, jsxNode);
 
-      expect(result.wxml).toContain('"this.data.a"');
-      expect(result.wxml).toContain('"this.data.b"');
+      expect(result.wxml).toContain("'this.data.a'");
+      expect(result.wxml).toContain("'this.data.b'");
     });
 
     test('should handle src attribute with expression', () => {
@@ -608,6 +609,83 @@ export default function Index() {
 
       expect(result.wxml).toContain('formatMessage');
       expect(result.wxml).not.toContain('__i18n');
+    });
+  });
+
+  describe('WXML-safe string serialization in attribute bindings', () => {
+    const compile = (jsx) => {
+      const code = `export default function Page() { return ${jsx}; }`;
+      const ast = parseCode(code);
+      const jsxNode = findJsxInExportDefault(ast);
+      return jsxElementToWxml(code, jsxNode).wxml;
+    };
+
+    // 校验所有 ="{{...}}" 属性绑定的 {{ }} 内部不含裸双引号（未被反斜杠转义的 "）。
+    // 裸双引号会让 WXML 分词器提前闭合属性，wcc 报 unexpected character '"'。
+    const assertBindingSafe = (wxml) => {
+      const re = /="\{\{([\s\S]*?)\}\}"/g;
+      let m;
+      while ((m = re.exec(wxml)) !== null) {
+        const inner = m[1];
+        for (let i = 0; i < inner.length; i++) {
+          if (inner[i] === '\\') { i++; continue; }
+          if (inner[i] === '"') {
+            throw new Error(`属性绑定内含裸双引号: ${m[0]}`);
+          }
+        }
+      }
+    };
+
+    test('string literal in wx:if emits single-quoted literal with no bare double quote', () => {
+      const wxml = compile(`<view wx:if={type === 'player'} />`);
+      expect(wxml).toContain(`wx:if="{{(type === 'player')}}"`);
+      assertBindingSafe(wxml);
+    });
+
+    test('logical && in binding is not entity-escaped', () => {
+      const wxml = compile(`<view wx:if={a && b} />`);
+      expect(wxml).toContain(`wx:if="{{(a && b)}}"`);
+      expect(wxml).not.toContain('&amp;');
+      assertBindingSafe(wxml);
+    });
+
+    test('string containing double quote escapes it inside a single-quoted literal', () => {
+      const wxml = compile(`<view title={'say "hi"'} />`);
+      expect(wxml).toContain(`title="{{'say \\"hi\\"'}}"`);
+      assertBindingSafe(wxml);
+    });
+
+    test('empty-string fallback does not produce a bare ""', () => {
+      const wxml = compile(`<input value={name || ''} />`);
+      expect(wxml).toContain(`value="{{(name || '')}}"`);
+      expect(wxml).not.toContain('""');
+      assertBindingSafe(wxml);
+    });
+
+    test('template literal concatenation has no bare double quote', () => {
+      const wxml = compile(`<view title={\`a-\${x ? 'b' : 'c'}\`} />`);
+      expect(wxml).toContain("'a-' + ((x ? 'b' : 'c'))");
+      assertBindingSafe(wxml);
+    });
+
+    test('ternary in a text child still renders (text content is not an attribute)', () => {
+      const wxml = compile(`<view>{type === 'team' ? '团队' : '选手'}</view>`);
+      expect(wxml).toContain('团队');
+      expect(wxml).toContain('选手');
+    });
+
+    test('inline arrow data-* array binding is unaffected', () => {
+      const wxml = compile(
+        `<view>{list.map(row => <button onClick={(e) => onTap(row)}>x</button>)}</view>`
+      );
+      expect(wxml).toContain('data-rsmax-h0="{{[row]}}"');
+      assertBindingSafe(wxml);
+    });
+
+    test('throws a clear compile error when a binding expression contains a bare double quote', () => {
+      // 箭头函数表达式走 getNodeCode 兜底回贴源码，内含 " 时应由 bind() 拦截并给出明确错误，
+      // 而不是产出坏 WXML 让微信开发者工具里才暴露。
+      expect(() => compile(`<view wx:if={() => "x"} />`)).toThrow(/裸双引号/);
     });
   });
 
