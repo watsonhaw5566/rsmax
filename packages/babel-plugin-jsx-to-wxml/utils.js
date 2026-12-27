@@ -54,14 +54,62 @@ function getNodeCode(code, node) {
 }
 
 /**
+ * 生成可安全嵌入 WXML 双引号属性 {{ }} 中的字符串字面量。
+ *
+ * 1) 用单引号包裹（WXML 社区惯例，wcc 支持）；
+ * 2) 值内裸 " 必须转成 \"：WXML 属性由双引号定界，分词先于表达式求值，
+ *    JS 字符串外层的引号无法阻止 XML 属性被提前闭合（wcc 实测）；
+ * 3) 同步转义反斜杠、单引号与行分隔符。
+ */
+function quoteWxmlString(value) {
+  const s = String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  return `'${s}'`;
+}
+
+/**
+ * 检测表达式代码中是否存在「裸双引号」（未被反斜杠转义的 "）。
+ * 这类字符一旦出现在 WXML 双引号属性的 {{ }} 内，会被 XML 分词器当作属性结束，
+ * 导致 wcc 报 unexpected character '"'。
+ */
+function hasBareDoubleQuote(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '"') return true;
+  }
+  return false;
+}
+
+/**
+ * 把表达式代码包装成 WXML 属性绑定 {{...}}，并在嵌入前做裸双引号防御校验。
+ * 仅用于「属性值」上下文；元素文本子节点不在属性内，允许裸 "，不走此函数。
+ */
+function bind(exprCode) {
+  if (hasBareDoubleQuote(exprCode)) {
+    throw new Error(
+      'rsmax: 生成的 WXML 属性绑定表达式含裸双引号，会导致小程序编译失败 ' +
+      '(unexpected character \'"\')。表达式：{{' + exprCode + '}}。' +
+      '请检查对应 JSX 属性值中的字符串字面量。'
+    );
+  }
+  return `{{${exprCode}}}`;
+}
+
+/**
  * 基于 AST 生成表达式代码，并剥离 this.data. / this. 前缀。
  * 相比原始源码正则替换，AST 方式不会破坏字符串字面量内部的 "this." 字样。
  */
 function exprToCode(node, code) {
   if (!node) return '';
 
-  // 字符串字面量：用 JSON.stringify 安全转义，避免引号/this. 被误处理
-  if (t.isStringLiteral(node)) return JSON.stringify(node.value);
+  // 字符串字面量：输出单引号字面量并转义内部 "，避免在 WXML 双引号属性中提前闭合
+  if (t.isStringLiteral(node)) return quoteWxmlString(node.value);
   if (t.isNumericLiteral(node)) return String(node.value);
   if (t.isBooleanLiteral(node)) return node.value ? 'true' : 'false';
   if (t.isNullLiteral(node)) return 'null';
@@ -213,18 +261,18 @@ function convertTemplateLiteral(code, node) {
     currentStr += text;
     if (i < expressions.length) {
       if (currentStr) {
-        parts.push("'" + currentStr.replace(/'/g, "\\'") + "'");
+        parts.push(quoteWxmlString(currentStr));
       }
       const expr = expressions[i];
       if (t.isStringLiteral(expr)) {
-        parts.push("'" + expr.value.replace(/'/g, "\\'") + "'");
+        parts.push(quoteWxmlString(expr.value));
       } else {
         parts.push('(' + getExpressionCode(code, expr) + ')');
       }
       currentStr = '';
     } else {
       if (currentStr) {
-        parts.push("'" + currentStr.replace(/'/g, "\\'") + "'");
+        parts.push(quoteWxmlString(currentStr));
       }
     }
   });
@@ -559,20 +607,20 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
         if (t.isStringLiteral(attr.value)) {
           attributes += ` class="${attr.value.value}"`;
         } else if (t.isJSXExpressionContainer(attr.value)) {
-          attributes += ` class="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+          attributes += ` class="${bind(getExpressionCode(code, attr.value.expression))}"`;
         }
       } else if (attrName === 'style') {
         if (t.isJSXExpressionContainer(attr.value)) {
           const styleStr = convertStyleObject(attr.value.expression, code);
           attributes += styleStr
             ? ` style="${styleStr}"`
-            : ` style="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+            : ` style="${bind(getExpressionCode(code, attr.value.expression))}"`;
         } else if (t.isStringLiteral(attr.value)) {
           attributes += ` style="${attr.value.value}"`;
         }
       } else if (attrName === 'wx:if' || attrName === 'wx:elif' || attrName === 'hidden') {
         if (t.isJSXExpressionContainer(attr.value)) {
-          attributes += ` ${attrName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+          attributes += ` ${attrName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
         }
       } else if (attrName === 'wx:else') {
         attributes += ' wx:else';
@@ -580,7 +628,7 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
         if (t.isStringLiteral(attr.value)) {
           attributes += ` ${attrName}="${attr.value.value}"`;
         } else if (t.isJSXExpressionContainer(attr.value)) {
-          attributes += ` ${attrName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+          attributes += ` ${attrName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
         }
       } else if (attrName === 'key' || attrName === 'wxKey') {
         // React 的 key 仅用于列表 diff：map 场景已反推为外层 block 的 wx:key，
@@ -589,7 +637,7 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
         if (t.isStringLiteral(attr.value)) {
           attributes += ` ${attrName}="${attr.value.value}"`;
         } else if (t.isJSXExpressionContainer(attr.value)) {
-          attributes += ` ${attrName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+          attributes += ` ${attrName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
         }
       } else if (isComponent) {
         const propName = /[A-Z]/.test(attrName)
@@ -603,7 +651,7 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
               attributes += ` ${propName}`;
             }
           } else {
-            attributes += ` ${propName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+            attributes += ` ${propName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
           }
         } else if (t.isStringLiteral(attr.value)) {
           attributes += ` ${propName}="${attr.value.value}"`;
@@ -615,7 +663,7 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
           if (t.isStringLiteral(attr.value)) {
             attributes += ` ${attrName}="${attr.value.value}"`;
           } else if (t.isJSXExpressionContainer(attr.value)) {
-            attributes += ` ${attrName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+            attributes += ` ${attrName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
           } else if (attr.value === null) {
             attributes += ` ${attrName}="true"`;
           }
@@ -627,7 +675,7 @@ function buildAttributes(code, openingElement, tagName, isComponent, loopScopes 
               attributes += ` ${attrName}`;
             }
           } else {
-            attributes += ` ${attrName}="{{${getExpressionCode(code, attr.value.expression)}}}"`;
+            attributes += ` ${attrName}="${bind(getExpressionCode(code, attr.value.expression))}"`;
           }
         } else if (t.isStringLiteral(attr.value)) {
           attributes += ` ${attrName}="${attr.value.value}"`;
@@ -744,7 +792,7 @@ function formatExpression(expr, code, indent, collectedComponents, loopScopes, c
   const listResult = handleListRendering(code, expr);
 
   if (listResult) {
-    lines.push(`${getIndent(indent)}<block wx:for="{{${listResult.listSource}}}" wx:for-item="${listResult.itemName}" wx:for-index="${listResult.indexName}" wx:key="${listResult.wxKey}">`);
+    lines.push(`${getIndent(indent)}<block wx:for="${bind(listResult.listSource)}" wx:for-item="${listResult.itemName}" wx:for-index="${listResult.indexName}" wx:key="${listResult.wxKey}">`);
     if (listResult.itemNode) {
       const innerScopes = loopScopes.concat([{itemName: listResult.itemName, indexName: listResult.indexName}]);
       lines.push(...formatNode(code, listResult.itemNode, indent + 1, collectedComponents, innerScopes, ctx));
@@ -759,11 +807,11 @@ function formatExpression(expr, code, indent, collectedComponents, loopScopes, c
     if (isBlockProducing(logicalExpr.right)) {
       const test = getExpressionCode(code, logicalExpr.left);
       if (logicalExpr.operator === '&&') {
-        lines.push(`${getIndent(indent)}<block wx:if="{{${test}}}">`);
+        lines.push(`${getIndent(indent)}<block wx:if="${bind(test)}">`);
         lines.push(...formatExpression(logicalExpr.right, code, indent + 1, collectedComponents, loopScopes, ctx));
         lines.push(`${getIndent(indent)}</block>`);
       } else if (logicalExpr.operator === '||') {
-        lines.push(`${getIndent(indent)}<block wx:if="{{${test}}}">`);
+        lines.push(`${getIndent(indent)}<block wx:if="${bind(test)}">`);
         lines.push(...formatExpression(logicalExpr.left, code, indent + 1, collectedComponents, loopScopes, ctx));
         lines.push(`${getIndent(indent)}</block>`);
         lines.push(`${getIndent(indent)}<block wx:else>`);
@@ -778,7 +826,7 @@ function formatExpression(expr, code, indent, collectedComponents, loopScopes, c
   const condExpr = unwrapParens(expr);
   if (t.isConditionalExpression(condExpr) && isBlockProducing(condExpr)) {
     const test = getExpressionCode(code, condExpr.test);
-    lines.push(`${getIndent(indent)}<block wx:if="{{${test}}}">`);
+    lines.push(`${getIndent(indent)}<block wx:if="${bind(test)}">`);
     lines.push(...formatExpression(condExpr.consequent, code, indent + 1, collectedComponents, loopScopes, ctx));
     lines.push(`${getIndent(indent)}</block>`);
 
@@ -787,7 +835,7 @@ function formatExpression(expr, code, indent, collectedComponents, loopScopes, c
         let current = unwrapParens(condExpr.alternate);
         while (current && t.isConditionalExpression(current)) {
           const elseTest = getExpressionCode(code, current.test);
-          lines.push(`${getIndent(indent)}<block wx:elif="{{${elseTest}}}">`);
+          lines.push(`${getIndent(indent)}<block wx:elif="${bind(elseTest)}">`);
           lines.push(...formatExpression(current.consequent, code, indent + 1, collectedComponents, loopScopes, ctx));
           lines.push(`${getIndent(indent)}</block>`);
 
